@@ -6,7 +6,7 @@ Run from any directory:
     python3 scripts/m3u_to_xmltv.py
 
 The script lists .m3u / .m3u8 files beside itself, lets you pick one, reads the
-playlist, and writes a new M3U with the XMLTV guide embedded in that file.
+playlist, and writes a new M3U with the XMLTV guide embedded at the top of that file.
 
 Programme data is taken from, in order:
   1. url-tvg / x-tvg-url on the #EXTM3U header
@@ -468,10 +468,11 @@ def output_m3u_path(playlist_path: Path) -> Path:
 
 
 def embed_xmltv_in_m3u(source_text: str, xml_bytes: bytes) -> str:
-    """Return an M3U that keeps the playlist and stores the XMLTV guide inside it."""
+    """Return an M3U with the XMLTV guide directly under the #EXTM3U header."""
     xml_text = xml_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     lines = source_text.splitlines()
-    out: list[str] = []
+    playlist_lines: list[str] = []
+    header = '#EXTM3U x-xmltv="embedded"'
     written_header = False
     skipping_old_guide = False
 
@@ -485,25 +486,23 @@ def embed_xmltv_in_m3u(source_text: str, xml_bytes: bytes) -> str:
                 skipping_old_guide = False
             continue
         if not written_header and stripped.upper().startswith("#EXTM3U"):
-            header = re.sub(
+            cleaned = re.sub(
                 r"""\s+(?:url-tvg|x-tvg-url|x-xmltv)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s]+)""",
                 "",
                 stripped,
                 flags=re.IGNORECASE,
             )
-            out.append(f'{header} x-xmltv="embedded"')
+            header = f'{cleaned} x-xmltv="embedded"'
             written_header = True
             continue
-        out.append(line)
+        playlist_lines.append(line)
 
-    if not written_header:
-        out.insert(0, '#EXTM3U x-xmltv="embedded"')
-
-    out.append(XMLTV_BEGIN)
+    out = [header, XMLTV_BEGIN]
     for xml_line in xml_text.split("\n"):
         # Comment prefix keeps XML lines from being read as stream URLs.
         out.append("#" + xml_line)
     out.append(XMLTV_END)
+    out.extend(playlist_lines)
     return "\n".join(out) + "\n"
 
 
@@ -555,7 +554,7 @@ def build_epg(playlist_path: Path) -> Path:
 
     output_path = output_m3u_path(playlist_path)
     output_path.write_text(embed_xmltv_in_m3u(text, xml_bytes), encoding="utf-8")
-    print(f"Wrote M3U with the XMLTV guide inside it: {output_path.name}")
+    print(f"Wrote M3U with the XMLTV guide at the top: {output_path.name}")
     return output_path
 
 
