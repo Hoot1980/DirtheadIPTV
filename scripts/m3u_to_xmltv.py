@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Build an XMLTV EPG from an M3U playlist in this script's folder.
+"""Build an M3U playlist that contains its XMLTV EPG.
 
 Run from any directory:
 
     python3 scripts/m3u_to_xmltv.py
 
 The script lists .m3u / .m3u8 files beside itself, lets you pick one, reads the
-playlist, and writes an XMLTV file next to it.
+playlist, and writes a new M3U with the XMLTV guide embedded in that file.
 
 Programme data is taken from, in order:
   1. url-tvg / x-tvg-url on the #EXTM3U header
@@ -14,9 +14,8 @@ Programme data is taken from, in order:
   3. A generated guide built from the channel list when no EPG source works
 
 Channel ids in the XMLTV match each entry's tvg-id when the playlist has one,
-otherwise the channel name, so a player can line the guide up with the M3U.
-The original playlist is left unchanged. A copy is written with url-tvg set to
-the XMLTV file that was created.
+otherwise the channel name, so the guide lines up with the channels in the M3U.
+The original playlist is left unchanged. The output file is an M3U.
 """
 
 from __future__ import annotations
@@ -72,6 +71,8 @@ def is_source_playlist(path: Path) -> bool:
     return (
         path.is_file()
         and path.suffix.lower() in PLAYLIST_SUFFIXES
+        and not name.endswith(".epg.m3u")
+        and not name.endswith(".epg.m3u8")
         and not name.endswith(".with-epg.m3u")
         and not name.endswith(".with-epg.m3u8")
     )
@@ -458,32 +459,67 @@ def fetch_provider_xmltv(urls: list[str], channels: list[Channel]) -> tuple[byte
     return None
 
 
-def output_paths(playlist_path: Path) -> tuple[Path, Path]:
-    xml_path = playlist_path.with_suffix(".xml")
-    linked_name = playlist_path.stem + ".with-epg" + playlist_path.suffix
-    return xml_path, playlist_path.with_name(linked_name)
+XMLTV_BEGIN = "#XMLTV-BEGIN"
+XMLTV_END = "#XMLTV-END"
 
 
-def write_playlist_with_epg(source_text: str, playlist_path: Path, xml_path: Path, dest: Path) -> None:
-    xml_uri = xml_path.resolve().as_uri()
+def output_m3u_path(playlist_path: Path) -> Path:
+    return playlist_path.with_name(playlist_path.stem + ".epg" + playlist_path.suffix)
+
+
+def embed_xmltv_in_m3u(source_text: str, xml_bytes: bytes) -> str:
+    """Return an M3U that keeps the playlist and stores the XMLTV guide inside it."""
+    xml_text = xml_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     lines = source_text.splitlines()
-    written_header = False
     out: list[str] = []
+    written_header = False
+    skipping_old_guide = False
+
     for line in lines:
-        if not written_header and line.strip().upper().startswith("#EXTM3U"):
-            stripped = re.sub(
-                r"""\s+(?:url-tvg|x-tvg-url)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s]+)""",
+        stripped = line.strip()
+        if stripped == XMLTV_BEGIN:
+            skipping_old_guide = True
+            continue
+        if skipping_old_guide:
+            if stripped == XMLTV_END:
+                skipping_old_guide = False
+            continue
+        if not written_header and stripped.upper().startswith("#EXTM3U"):
+            header = re.sub(
+                r"""\s+(?:url-tvg|x-tvg-url|x-xmltv)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s]+)""",
                 "",
-                line.strip(),
+                stripped,
                 flags=re.IGNORECASE,
             )
-            out.append(f'{stripped} url-tvg="{xml_uri}"')
+            out.append(f'{header} x-xmltv="embedded"')
             written_header = True
-        else:
-            out.append(line)
+            continue
+        out.append(line)
+
     if not written_header:
-        out.insert(0, f'#EXTM3U url-tvg="{xml_uri}"')
-    dest.write_text("\n".join(out) + "\n", encoding="utf-8")
+        out.insert(0, '#EXTM3U x-xmltv="embedded"')
+
+    out.append(XMLTV_BEGIN)
+    for xml_line in xml_text.split("\n"):
+        # Comment prefix keeps XML lines from being read as stream URLs.
+        out.append("#" + xml_line)
+    out.append(XMLTV_END)
+    return "\n".join(out) + "\n"
+
+
+def extract_embedded_xmltv(m3u_text: str) -> str:
+    collecting = False
+    xml_lines: list[str] = []
+    for line in m3u_text.splitlines():
+        stripped = line.strip()
+        if stripped == XMLTV_BEGIN:
+            collecting = True
+            continue
+        if collecting and stripped == XMLTV_END:
+            break
+        if collecting:
+            xml_lines.append(line[1:] if line.startswith("#") else line)
+    return "\n".join(xml_lines).strip()
 
 
 def build_epg(playlist_path: Path) -> Path:
@@ -502,27 +538,25 @@ def build_epg(playlist_path: Path) -> Path:
         if url not in sources:
             sources.append(url)
 
-    xml_path, linked_path = output_paths(playlist_path)
     fetched = fetch_provider_xmltv(sources, playlist.channels) if sources else None
     if fetched:
         xml_bytes, source_url, channel_count, programme_count = fetched
-        xml_path.write_bytes(xml_bytes)
-        print(f"Wrote provider EPG to {xml_path.name} ({channel_count} channels, {programme_count} programmes).")
+        print(
+            f"Loaded provider EPG ({channel_count} channels, {programme_count} programmes)."
+        )
         print(f"Source: {redact(source_url)}")
     else:
         if sources:
-            print("No provider EPG could be loaded. Writing a guide from the M3U channel list.")
+            print("No provider EPG could be loaded. Building the guide from the M3U channel list.")
         else:
-            print("This playlist has no EPG URL. Writing a guide from the M3U channel list.")
-        xml_path.write_bytes(generated_xmltv(playlist.channels, playlist_path.name))
-        print(
-            f"Wrote generated EPG to {xml_path.name} "
-            f"({unique_count} channels, {GENERATED_HOURS} hours)."
-        )
+            print("This playlist has no EPG URL. Building the guide from the M3U channel list.")
+        xml_bytes = generated_xmltv(playlist.channels, playlist_path.name)
+        print(f"Built generated EPG ({unique_count} channels, {GENERATED_HOURS} hours).")
 
-    write_playlist_with_epg(text, playlist_path, xml_path, linked_path)
-    print(f"Wrote playlist copy with url-tvg pointing at the EPG: {linked_path.name}")
-    return xml_path
+    output_path = output_m3u_path(playlist_path)
+    output_path.write_text(embed_xmltv_in_m3u(text, xml_bytes), encoding="utf-8")
+    print(f"Wrote M3U with the XMLTV guide inside it: {output_path.name}")
+    return output_path
 
 
 def main(argv: list[str]) -> int:
